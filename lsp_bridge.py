@@ -703,32 +703,33 @@ class LspBridge:
 
     # Functions for local handling
     def event_dispatcher(self):
-        try:
-            while True:
-                message = self.event_queue.get(True)
-
+        while True:
+            message = self.event_queue.get(True)
+            try:
                 if message["name"] == "close_file":
                     self._close_file(message["content"])
+                elif message["name"] == "server_process_exit":
+                    self._handle_server_process_exit(message["content"])
                 elif message["name"] == "action_func":
                     (func_name, func_args) = message["content"]
                     getattr(self, func_name)(*func_args)
-
+            except:
+                logger.error(traceback.format_exc())
+            finally:
                 self.event_queue.task_done()
-        except:
-            logger.error(traceback.format_exc())
 
     def message_dispatcher(self):
-        try:
-            while True:
-                message = self.message_queue.get(True)
+        while True:
+            message = self.message_queue.get(True)
+            try:
                 if message["name"] == "server_process_exit":
                     self.handle_server_process_exit(message["content"])
                 else:
                     logger.error("Unhandled lsp-bridge message: %s" % message)
-
+            except:
+                logger.error(traceback.format_exc())
+            finally:
                 self.message_queue.task_done()
-        except:
-            logger.error(traceback.format_exc())
 
     def rename_file(self, old_filepath, new_filepath):
         if is_in_path_dict(FILE_ACTION_DICT, old_filepath):
@@ -956,6 +957,11 @@ class LspBridge:
 
         lsp_server_name = "{}#{}".format(path_as_key(project_path), lang_server_info["name"])
 
+        if lsp_server_name in LSP_SERVER_DICT:
+            existing_server = LSP_SERVER_DICT[lsp_server_name]
+            if hasattr(existing_server, "is_alive") and not existing_server.is_alive():
+                self._handle_server_process_exit((lsp_server_name, existing_server))
+
         if lsp_server_name not in LSP_SERVER_DICT:
             LSP_SERVER_DICT[lsp_server_name] = LspServer(
                 message_queue=self.message_queue,
@@ -1004,6 +1010,15 @@ class LspBridge:
             if is_remote_path(filepath):
                 return
             open_file_success = True
+
+            if is_in_path_dict(FILE_ACTION_DICT, filepath):
+                action = get_from_path_dict(FILE_ACTION_DICT, filepath)
+                dead_servers = [
+                    server for server in action.get_lsp_servers()
+                    if hasattr(server, "is_alive") and not server.is_alive()
+                ]
+                for dead_server in dead_servers:
+                    self._handle_server_process_exit((dead_server.server_name, dead_server))
 
             if not is_in_path_dict(FILE_ACTION_DICT, filepath):
                 open_file_success = self.open_file(filepath)  # _do is called inside event_loop, so we can block here.
@@ -1071,10 +1086,35 @@ class LspBridge:
     def codeium_get_api_key(self, auth_token):
         self.codeium.get_api_key(auth_token)
 
-    def handle_server_process_exit(self, server_name):
+    def handle_server_process_exit(self, server_info):
+        self.event_queue.put({
+            "name": "server_process_exit",
+            "content": server_info
+        })
+
+    def _handle_server_process_exit(self, server_info):
+        if isinstance(server_info, tuple):
+            server_name, server = server_info
+        else:
+            server_name, server = server_info, None
+
+        removed_server = None
         if server_name in LSP_SERVER_DICT:
-            log_time("Exit server {}".format(server_name))
-            del LSP_SERVER_DICT[server_name]
+            current_server = LSP_SERVER_DICT[server_name]
+            if server is None or current_server is server:
+                log_time("Exit server {}".format(server_name))
+                removed_server = LSP_SERVER_DICT.pop(server_name)
+
+        target_server = server or removed_server
+        stale_filepaths = []
+        for filepath, action in list(FILE_ACTION_DICT.items()):
+            action_servers = action.get_lsp_servers()
+            if any((target_server is not None and s is target_server) or
+                   (target_server is None and getattr(s, "server_name", None) == server_name)
+                   for s in action_servers):
+                stale_filepaths.append(filepath)
+        for filepath in stale_filepaths:
+            FILE_ACTION_DICT.pop(filepath, None)
 
     def close_client(self):
         for client in self.client_dict.values():

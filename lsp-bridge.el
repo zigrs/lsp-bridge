@@ -1556,10 +1556,13 @@ So we build this macro to restore postion after code format."
       (when buffer-file-name
         (lsp-bridge-call-async "search_file_words_close_file" (lsp-bridge-get-buffer-file-name-text))))))
 
-(defun lsp-bridge-set-prefix-style (prefix-style)
+(defun lsp-bridge-set-prefix-style (filename &optional filehost prefix-style)
   ;; Wen LSP server need `acm-get-input-prefix-bound' return ASCII keyword prefix,
   ;; other LSP server need use `bounds-of-thing-at-point' of symbol as keyword prefix.
-  (setq-local acm-input-bound-style prefix-style))
+  (if prefix-style
+      (lsp-bridge--with-file-buffer filename filehost
+                                    (setq-local acm-input-bound-style prefix-style))
+    (setq-local acm-input-bound-style filename)))
 
 (defun lsp-bridge-set-server-names (filename filehost server-names)
   (lsp-bridge--with-file-buffer filename filehost

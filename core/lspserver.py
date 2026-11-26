@@ -158,7 +158,10 @@ class LspServerSender(MessageSender):
     def run(self) -> None:
         try:
             # Send "initialize" request.
-            self.send_message(self.init_queue.get())
+            init_message = self.init_queue.get()
+            if init_message is None:
+                return
+            self.send_message(init_message)
 
             # Wait until initialized.
             self.initialized.wait()
@@ -166,11 +169,15 @@ class LspServerSender(MessageSender):
             # Send other initialization-related messages.
             while not self.init_queue.empty():
                 message = self.init_queue.get()
+                if message is None:
+                    return
                 self.send_message(message)
 
             # Send all others.
             while self.process.poll() is None:
                 message = self.queue.get()
+                if message is None:
+                    break
                 self.send_message(message)
         except:
             logger.error(traceback.format_exc())
@@ -199,10 +206,11 @@ def resend_inlay_hint_request_after_content_modified_error(message):
 
 class LspServerReceiver(MessageReceiver):
 
-    def __init__(self, process: subprocess.Popen, server_name):
+    def __init__(self, process: subprocess.Popen, server_name, on_exit=None):
         super().__init__(process)
 
         self.server_name = server_name
+        self.on_exit = on_exit
 
     def emit_message(self, line):
         if not line:
@@ -261,6 +269,13 @@ class LspServerReceiver(MessageReceiver):
                 logger.info(self.process.stderr.read())
         except:
             logger.error(traceback.format_exc())
+        finally:
+            self.queue.put(None)
+            if self.on_exit is not None:
+                try:
+                    self.on_exit()
+                except:
+                    logger.error(traceback.format_exc())
 
 class LspServer:
     def __init__(self, message_queue, project_path, server_info, server_name, enable_diagnostics):
@@ -322,7 +337,7 @@ class LspServer:
         cwd = self.project_path
         if os.path.isfile(self.project_path): # single file
             cwd = os.path.dirname(self.project_path)
-        logger.error(f"cwd:{cwd}")
+        logger.debug(f"cwd:{cwd}")
         self.lsp_subprocess = subprocess.Popen(self.server_info["command"],
                                                bufsize=DEFAULT_BUFFER_SIZE,
                                                stdin=PIPE,
@@ -330,8 +345,10 @@ class LspServer:
                                                stderr=stderr,
                                                cwd=cwd)
 
+        self._exit_notified = False
+
         # Two separate thread (read/write) to communicate with LSP server.
-        self.receiver = LspServerReceiver(self.lsp_subprocess, self.server_info["name"])
+        self.receiver = LspServerReceiver(self.lsp_subprocess, self.server_info["name"], on_exit=self.handle_process_exit)
         self.receiver.start()
 
         self.sender = LspServerSender(self.lsp_subprocess, self.server_info["name"], self.project_name)
@@ -360,13 +377,34 @@ class LspServer:
         # then LSP server will return file information, such as completion, find-define, find-references and rename etc.
         self.send_did_open_notification(fa)
 
+    def is_alive(self):
+        return self.lsp_subprocess is not None and self.lsp_subprocess.poll() is None
+
+    def notify_server_process_exit(self):
+        if not self._exit_notified:
+            self._exit_notified = True
+            self.message_queue.put({
+                "name": "server_process_exit",
+                "content": (self.server_name, self)
+            })
+
+    def handle_process_exit(self):
+        self.stop_workspace_watch_files()
+        if hasattr(self, "sender") and self.sender is not None:
+            self.sender.init_queue.put(None)
+            self.sender.initialized.set()
+            self.sender.queue.put(None)
+        self.notify_server_process_exit()
+
     def lsp_message_dispatcher(self):
-        try:
-            while True:
+        while True:
+            try:
                 message = self.receiver.get_message()
+                if message is None:
+                    break
                 self.handle_recv_message(message["content"])
-        except:
-            logger.error(traceback.format_exc())
+            except:
+                logger.error(traceback.format_exc())
 
     def send_initialize_request(self):
         self.worksplace_folder = get_emacs_func_result("get-workspace-folder", self.project_path)
@@ -394,8 +432,10 @@ class LspServer:
             workspace_folder_paths = [self.worksplace_folder]
         elif isinstance(self.worksplace_folder, list) and self.worksplace_folder:
             workspace_folder_paths = self.worksplace_folder
-        else:
+        elif not os.path.isfile(self.project_path):
             workspace_folder_paths = [self.project_path]
+        else:
+            workspace_folder_paths = []
 
         paths = []
         seen = set()
@@ -863,10 +903,12 @@ class LspServer:
         elif message["method"] == "workspace/applyEdit":
             eval_in_emacs("lsp-bridge-workspace-apply-edit", message["params"]["edit"])
             self.sender.send_response(message["id"], { "applied": True })
+        elif message["method"] == "workspace/workspaceFolders":
+            self.sender.send_response(message["id"], self.get_workspace_folders())
 
     def handle_id_message(self, message):
         if "id" in message:
-            if message["id"] == self.initialize_id:
+            if "method" not in message and message["id"] == self.initialize_id:
                 # STEP 2: tell LSP server that client is ready.
                 # We need wait LSP server response 'initialize', then we send 'initialized' notification.
                 self.save_attribute_from_message(message)
@@ -875,15 +917,14 @@ class LspServer:
                 # After 'initialized' message finish, we should send 'workspace/didChangeConfiguration' notification.
                 # The setting parameters of each language server are different.
                 self.send_initialize_response(message)
-            else:
-                if "method" not in message and message["id"] in self.request_dict:
-                    handler = self.request_dict[message["id"]]
-                    handler.handle_response(
-                        request_id=message["id"],
-                        response=message["result"],
-                    )
-                else:
-                    self.handle_workspace_message(message)
+            elif "method" not in message and message["id"] in self.request_dict:
+                handler = self.request_dict[message["id"]]
+                handler.handle_response(
+                    request_id=message["id"],
+                    response=message["result"],
+                )
+            elif "method" in message:
+                self.handle_workspace_message(message)
 
     def handle_work_done_progress_message(self, message):
         if "method" in message and message["method"] in ["window/workDoneProgress/create", "$/progress"]:
@@ -951,15 +992,10 @@ class LspServer:
 
             self.sender.send_response(message["id"], None)
 
-        if "method" in message and message["method"] in ["client/unregisterCapability"]:
-            # Reply is mandatory: gopls blocks its session (and the shared
-            # daemon forwarder) waiting for this response, after which every
-            # request (definition, references, etc.) hangs forever.
-            self.sender.send_response(message["id"], None)
-
     ANSWERED_SERVER_REQUEST_METHODS = [
         "workspace/configuration",
         "workspace/applyEdit",
+        "workspace/workspaceFolders",
         "window/workDoneProgress/create",
         "client/registerCapability",
         "client/unregisterCapability",
@@ -989,6 +1025,7 @@ class LspServer:
         self.handle_id_message(message)
         self.handle_work_done_progress_message(message)
         self.handle_register_capability_message(message)
+        self.handle_unanswered_request_message(message)
 
         logger.debug(json.dumps(message, indent=3))
 
@@ -1004,12 +1041,12 @@ class LspServer:
             self.workspace_file_watch_handler = MultiFileHandler(self)
 
     def stop_workspace_watch_files(self):
-        if self.workspace_file_watcher:
-            self.workspace_file_watcher.unschedule_all()
-            self.workspace_file_watcher.stop()
-
-            self.workspace_file_watcher = None
-            self.workspace_file_watch_handler = None
+        watcher = self.workspace_file_watcher
+        self.workspace_file_watcher = None
+        self.workspace_file_watch_handler = None
+        if watcher:
+            watcher.unschedule_all()
+            watcher.stop()
 
     def monitor_workspace_files(self, file_paths):
         if len(file_paths) > 0:
@@ -1083,10 +1120,7 @@ class LspServer:
             # Stop workspace file watcher.
             self.stop_workspace_watch_files()
 
-            self.message_queue.put({
-                "name": "server_process_exit",
-                "content": self.server_name
-            })
+            self.notify_server_process_exit()
             self.exit()
 
     def exit(self):

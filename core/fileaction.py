@@ -139,7 +139,7 @@ class FileAction:
 
         # Set acm-input-bound-style when opened file.
         if self.single_server_info is not None:
-            eval_in_emacs("lsp-bridge-set-prefix-style", self.single_server_info.get("prefixStyle", "ascii"))
+            eval_in_emacs("lsp-bridge-set-prefix-style", self.filepath, get_lsp_file_host(), self.single_server_info.get("prefixStyle", "ascii"))
 
         # Init server names.
         eval_in_emacs("lsp-bridge-set-server-names", self.filepath, get_lsp_file_host(), self.get_lsp_server_names())
